@@ -7,13 +7,13 @@ on:
     paths:
       - ".github/workflows/render-market-hours.yml"
   schedule:
-    # Resume attempts: 8:45, 8:50, 8:55, 9:00 and 9:05 IST (Mon-Fri).
+    # Resume attempts: 8:00, 8:05, 8:10, 8:15 and 8:20 IST (Mon-Fri).
     # Early checks provide a startup buffer; the dashboard remains market-hours gated.
-    - cron: "15 3 * * 1-5"
-    - cron: "20 3 * * 1-5"
-    - cron: "25 3 * * 1-5"
-    - cron: "30 3 * * 1-5"
-    - cron: "35 3 * * 1-5"
+    - cron: "30 2 * * 1-5"
+    - cron: "35 2 * * 1-5"
+    - cron: "40 2 * * 1-5"
+    - cron: "45 2 * * 1-5"
+    - cron: "50 2 * * 1-5"
     # Suspend attempts: 3:00, 3:05, 3:10, 3:15 and 3:20 PM IST (Mon-Fri).
     - cron: "30 9 * * 1-5"
     - cron: "35 9 * * 1-5"
@@ -39,7 +39,7 @@ concurrency:
 jobs:
   control-render:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Reconcile Render service state
         env:
@@ -67,7 +67,7 @@ jobs:
             TARGET_ACTION="verify"
           else
             case "$SCHEDULE_CRON" in
-              "15 3 * * 1-5"|"20 3 * * 1-5"|"25 3 * * 1-5"|"30 3 * * 1-5"|"35 3 * * 1-5")
+              "30 2 * * 1-5"|"35 2 * * 1-5"|"40 2 * * 1-5"|"45 2 * * 1-5"|"50 2 * * 1-5")
                 TARGET_ACTION="resume"
                 ;;
               "30 9 * * 1-5"|"35 9 * * 1-5"|"40 9 * * 1-5"|"45 9 * * 1-5"|"50 9 * * 1-5")
@@ -162,9 +162,9 @@ jobs:
 
           wait_for_dashboard_health() {
             local attempt code body tmp
-            for attempt in $(seq 1 24); do
+            for attempt in $(seq 1 90); do
               tmp="$(mktemp)"
-              if code="$(curl --silent --show-error --connect-timeout 5 --max-time 10 \
+              if code="$(curl --silent --show-error --connect-timeout 3 --max-time 5 \
                 --output "$tmp" --write-out '%{http_code}' \
                 "https://fyers-fno-live-screener.onrender.com/health")"; then
                 body="$(cat "$tmp" 2>/dev/null || true)"
@@ -178,10 +178,10 @@ jobs:
                 echo "Dashboard health check passed."
                 return 0
               fi
-              echo "Dashboard is not healthy yet (HTTP $code); check $attempt/24."
+              echo "Dashboard is not healthy yet (HTTP $code); check $attempt/90."
               sleep 10
             done
-            echo "Render resumed but dashboard health did not become ready within four minutes." >&2
+            echo "Render resumed but dashboard health did not become ready within the configured startup retry window." >&2
             return 1
           }
 
