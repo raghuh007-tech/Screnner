@@ -146,6 +146,16 @@ class BackgroundScannerTests(unittest.TestCase):
                 scanner.background_scan_loop()
         scan.assert_not_called()
 
+    def test_gunicorn_post_worker_init_starts_scanner(self):
+        import importlib.util
+        config_path = APP_DIR / "gunicorn.conf.py"
+        spec = importlib.util.spec_from_file_location("oldpal_gunicorn_config", config_path)
+        config = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(config)
+        with patch.object(scanner, "start_background_scanner") as start:
+            config.post_worker_init(object())
+        start.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
