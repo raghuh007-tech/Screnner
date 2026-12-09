@@ -111,6 +111,12 @@ ivf_refresh_running = False
 ivf_refresh_at = {}
 IVF_REFRESH_SECONDS = 60
 
+# One server-side scan cycle at a time; the browser is not the scan scheduler.
+scan_cycle_lock = threading.Lock()
+scanner_thread_start_lock = threading.Lock()
+scanner_thread_started = False
+BACKGROUND_SCAN_INTERVAL_SECONDS = 60
+
 
 def trim_recent_intraday_sessions(candles, today=None, keep_sessions=21):
     """Keep the latest 20 completed sessions plus today's candles for live volume rules."""
@@ -361,6 +367,19 @@ def init_history_store():
             db.execute("""
                 CREATE INDEX IF NOT EXISTS idx_top_gainer_change_history_date
                 ON top_gainer_change_history(trade_date, id DESC)
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS top_gainer_entry_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trade_date TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    entered_at TEXT NOT NULL,
+                    alert_sent INTEGER NOT NULL DEFAULT 0
+                )
+            """)
+            db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_top_gainer_entry_events_pending
+                ON top_gainer_entry_events(trade_date, symbol, alert_sent, id)
             """)
             # Retain compatibility with the legacy active-signal table.
             alert_rows = db.execute(
@@ -1092,7 +1111,7 @@ def build_top_gainers(quotes, symbols, now):
 
 
 def mark_new_top_gainer_entries(gainers, now):
-    """Persist first-time Top 10 entries and retain NEW status for the full IST day."""
+    """Persist first-time Top 10 entries and every later re-entry for the IST day."""
     trade_date = now.astimezone(IST).date().isoformat()
     current_symbols = [str(row['symbol']).upper() for row in gainers]
     with history_db_lock:
@@ -1101,7 +1120,7 @@ def mark_new_top_gainer_entries(gainers, now):
                 "SELECT symbols_json FROM top_gainer_snapshot WHERE trade_date=?", (trade_date,)
             ).fetchone()
             if previous is None:
-                # First scan is baseline; only later entrants receive NEW.
+                # First scan is the baseline; do not send alerts for stocks already in Top 10.
                 for row in gainers:
                     db.execute(
                         "INSERT OR IGNORE INTO top_gainer_daily_state(trade_date,symbol,first_seen_at,is_new,alert_sent) VALUES (?,?,?,0,1)",
@@ -1113,6 +1132,7 @@ def mark_new_top_gainer_entries(gainers, now):
                 for row in gainers:
                     symbol = str(row['symbol']).upper()
                     if symbol not in previous_symbols:
+                        # Keep the day's NEW badge, but create a separate alert event for each entry.
                         db.execute(
                             "INSERT OR IGNORE INTO top_gainer_daily_state(trade_date,symbol,first_seen_at,is_new,alert_sent) VALUES (?,?,?,1,0)",
                             (trade_date, symbol, now.isoformat(timespec='seconds'))
@@ -1131,6 +1151,11 @@ def mark_new_top_gainer_entries(gainers, now):
                              removed[index] if index < len(removed) else None)
                             for index in range(event_count)
                         ]
+                    )
+                if added:
+                    db.executemany(
+                        "INSERT INTO top_gainer_entry_events(trade_date,symbol,entered_at,alert_sent) VALUES (?,?,?,0)",
+                        [(trade_date, symbol, now.isoformat(timespec='seconds')) for symbol in added]
                     )
             db.execute(
                 "INSERT INTO top_gainer_snapshot(trade_date,symbols_json) VALUES (?,?) "
@@ -1154,7 +1179,7 @@ def mark_new_top_gainer_entries(gainers, now):
             ('Near 52W high', bool(row.get('near_52w_high'))),
         ]
         row['new_entry_confirmations'] = [{'label': label, 'passed': passed} for label, passed in checks]
-        row['new_entry_confirmation_count'] = sum(1 for _, passed in checks if passed)
+        row['new_entry_confirmation_count'] = sum(1 for _, passed in checks)
     return gainers
 
 
@@ -1180,7 +1205,7 @@ def get_top_gainer_change_history(now=None, limit=10):
 
 
 def send_new_top_gainer_alerts(gainers, now):
-    """Alert once for every new Top 10 entrant, but only through 10:30 AM IST."""
+    """Send one Telegram alert for every new Top 10 entry/re-entry through 10:30 AM IST."""
     local_now = now.astimezone(IST)
     if (local_now.hour, local_now.minute) > (10, 30):
         return
@@ -1188,48 +1213,54 @@ def send_new_top_gainer_alerts(gainers, now):
     chat_id = os.getenv('TELEGRAM_CHAT_ID', '').strip()
     if not bot_token or not chat_id:
         return
-    trade_date = now.astimezone(IST).date().isoformat()
+    trade_date = local_now.date().isoformat()
     with telegram_alert_lock:
         for row in gainers:
-            if not row.get('is_new_entry'):
-                continue
             symbol = str(row['symbol']).upper()
-            with _history_db_connect() as db:
-                state = db.execute(
-                    "SELECT alert_sent, first_seen_at FROM top_gainer_daily_state WHERE trade_date=? AND symbol=?",
-                    (trade_date, symbol)
-                ).fetchone()
-            if not state or state[0]:
-                continue
-            volume_text = 'PASS' if row.get('volume_confirmed') else 'NO'
-            pdh_text = 'PASS' if row.get('pdh_breakout') else 'NO'
-            high_text = 'NEAR 52W HIGH' if row.get('near_52w_high') else 'NOT NEAR / DATA N/A'
-            message = (
-                f"🆕 NEW TOP 10 GAINER\\n{symbol} | {row['change_pct']:+.2f}%\\n"
-                f"Entered: {now.strftime('%H:%M IST')}\\n"
-                f"Volume ≥3x: {volume_text} | PDH breakout: {pdh_text}\\n"
-                f"52W: {high_text} (info only)\\n"
-                f"Score: {row.get('new_entry_confirmation_count', 0)}/3\\n"
-                "Open screener to view chart: https://fyers-fno-live-screener.onrender.com"
-            )
-            try:
-                response = requests.post(
-                    f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                    json={'chat_id': chat_id, 'text': message, 'disable_web_page_preview': True},
-                    timeout=8,
+            with history_db_lock:
+                with _history_db_connect() as db:
+                    pending = db.execute(
+                        "SELECT id, entered_at FROM top_gainer_entry_events "
+                        "WHERE trade_date=? AND symbol=? AND alert_sent=0 ORDER BY id",
+                        (trade_date, symbol)
+                    ).fetchall()
+            for event_id, entered_at in pending:
+                try:
+                    entered_time = datetime.fromisoformat(entered_at).astimezone(IST).strftime('%H:%M:%S')
+                except (TypeError, ValueError):
+                    entered_time = local_now.strftime('%H:%M:%S')
+                volume_text = 'PASS' if row.get('volume_confirmed') else 'NO'
+                pdh_text = 'PASS' if row.get('pdh_breakout') else 'NO'
+                high_text = 'NEAR 52W HIGH' if row.get('near_52w_high') else 'NOT NEAR / DATA N/A'
+                message = (
+                    f"🆕 NEW TOP 10 GAINER\\n{symbol} | {row['change_pct']:+.2f}%\\n"
+                    f"Entered: {entered_time} IST\\n"
+                    f"Volume ≥3x: {volume_text} | PDH breakout: {pdh_text}\\n"
+                    f"52W: {high_text} (info only)\\n"
+                    f"Score: {row.get('new_entry_confirmation_count', 0)}/3\\n"
+                    "Open screener to view chart: https://fyers-fno-live-screener.onrender.com"
                 )
-                payload = response.json() if response.content else {}
-                if response.status_code == 200 and payload.get('ok') is True:
-                    with _history_db_connect() as db:
-                        db.execute(
-                            "UPDATE top_gainer_daily_state SET alert_sent=1 WHERE trade_date=? AND symbol=?",
-                            (trade_date, symbol)
-                        )
-                    app.logger.info('Telegram NEW Top 10 Gainer alert sent for %s', symbol)
-                else:
-                    app.logger.warning('Telegram NEW Top 10 Gainer alert failed for %s: HTTP %s', symbol, response.status_code)
-            except (requests.RequestException, ValueError) as exc:
-                app.logger.warning('Telegram NEW Top 10 Gainer alert request failed for %s: %s', symbol, exc)
+                try:
+                    response = requests.post(
+                        f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                        json={'chat_id': chat_id, 'text': message, 'disable_web_page_preview': True},
+                        timeout=8,
+                    )
+                    payload = response.json() if response.content else {}
+                    if response.status_code == 200 and payload.get('ok') is True:
+                        with history_db_lock:
+                            with _history_db_connect() as db:
+                                db.execute(
+                                    "UPDATE top_gainer_entry_events SET alert_sent=1 WHERE id=?",
+                                    (event_id,)
+                                )
+                        app.logger.info('Telegram Top 10 entry alert sent for %s (event %s)', symbol, event_id)
+                    else:
+                        app.logger.warning('Telegram Top 10 entry alert failed for %s: HTTP %s', symbol, response.status_code)
+                        break
+                except (requests.RequestException, ValueError) as exc:
+                    app.logger.warning('Telegram Top 10 entry alert request failed for %s: %s', symbol, exc)
+                    break
 
 
 def build_scan_row(symbol, quote, now=None):
@@ -1823,11 +1854,11 @@ def ivf_volume_method_comparison():
     })
 
 
-@app.route('/api/scan')
-def scan():
-    try:
+def run_scan_cycle():
+    """Run one complete scan independently of any browser request."""
+    with scan_cycle_lock:
         if not TOKEN:
-            return jsonify({'error': 'Connect ZERODHA to start the live scan.', 'rows': []}), 400
+            raise RuntimeError('Connect ZERODHA to start the live scan.')
         if not cache['symbols']:
             cache['symbols'] = get_symbol_universe()
         symbols = cache['symbols']
@@ -1858,9 +1889,8 @@ def scan():
         top_gainers = build_top_gainers(quotes, symbols, now)
         top_gainers = mark_new_top_gainer_entries(top_gainers, now)
         send_new_top_gainer_alerts(top_gainers, now)
-        top_gainer_symbols = {row['symbol'].upper() for row in top_gainers}
         context = market_context()
-        return jsonify({
+        return {
             'rows': rows,
             'top_gainers': top_gainers,
             'top_gainer_history': get_top_gainer_change_history(now),
@@ -1879,11 +1909,51 @@ def scan():
             'history_running': history_running,
             'updated_at': now.isoformat(timespec='seconds'),
             'market_time': now.strftime('%H:%M:%S IST'),
-        })
+        }
+
+
+def background_scan_loop():
+    """Keep market scanning and Telegram alerts running even when no browser is open."""
+    app.logger.info('Background scanner loop started; market window 09:15-15:00 IST, interval 60 seconds.')
+    while True:
+        now = datetime.now(IST)
+        market_open = now.weekday() < 5 and (now.hour, now.minute) >= (9, 15) and (now.hour, now.minute) < (15, 0)
+        if not market_open:
+            time.sleep(15)
+            continue
+        cycle_started = time.monotonic()
+        try:
+            result = run_scan_cycle()
+            app.logger.info(
+                'Background scan completed at %s: %s/%s quotes, %s matches, %s Top 10 gainers.',
+                result.get('market_time'), result.get('coverage'), result.get('universe'),
+                result.get('matched'), len(result.get('top_gainers') or [])
+            )
+        except Exception as exc:
+            app.logger.exception('Background scan cycle failed: %s', exc)
+        remaining = BACKGROUND_SCAN_INTERVAL_SECONDS - (time.monotonic() - cycle_started)
+        if remaining > 0:
+            time.sleep(remaining)
+
+
+def start_background_scanner():
+    """Start exactly one daemon scanner thread in the single Gunicorn worker."""
+    global scanner_thread_started
+    with scanner_thread_start_lock:
+        if scanner_thread_started:
+            return
+        thread = threading.Thread(target=background_scan_loop, name='oldpal-background-scanner', daemon=True)
+        thread.start()
+        scanner_thread_started = True
+
+
+@app.route('/api/scan')
+def scan():
+    try:
+        return jsonify(run_scan_cycle())
     except Exception as exc:
         cache['last_error'] = str(exc)
         return jsonify({'error': str(exc), 'rows': []}), 400
-
 
 
 @app.route('/api/chart/<symbol>')
@@ -2996,6 +3066,11 @@ def backtest_strategy_v2_run():
             strategy_v2_state.update({'status':'running','message':'IVF V2 calculation started.'})
     threading.Thread(target=_strategy_v2_compute,name='backtest-strategy-v2-worker',daemon=True).start()
     return jsonify({'ok':True,'message':'IVF V2 calculation started.'})
+
+
+# Gunicorn imports this module in its single web worker. Start scanning on the
+# server itself so Telegram alerts do not depend on an open dashboard/browser.
+start_background_scanner()
 
 
 if __name__ == '__main__':
