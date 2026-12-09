@@ -7,13 +7,13 @@ on:
     paths:
       - ".github/workflows/render-market-hours.yml"
   schedule:
-    # Resume attempts: 8:00, 8:05, 8:10, 8:15 and 8:20 IST (Mon-Fri).
-    # Early checks provide a startup buffer; the dashboard remains market-hours gated.
-    - cron: "30 2 * * 1-5"
-    - cron: "35 2 * * 1-5"
-    - cron: "40 2 * * 1-5"
-    - cron: "45 2 * * 1-5"
-    - cron: "50 2 * * 1-5"
+    # Resume attempts: 8:30, 8:35, 8:40, 8:45 and 8:50 IST (Mon-Fri).
+    # Startup buffer before the 09:15 IST market open.
+    - cron: "0 3 * * 1-5"
+    - cron: "5 3 * * 1-5"
+    - cron: "10 3 * * 1-5"
+    - cron: "15 3 * * 1-5"
+    - cron: "20 3 * * 1-5"
     # Suspend attempts: 3:00, 3:05, 3:10, 3:15 and 3:20 PM IST (Mon-Fri).
     - cron: "30 9 * * 1-5"
     - cron: "35 9 * * 1-5"
@@ -67,7 +67,7 @@ jobs:
             TARGET_ACTION="verify"
           else
             case "$SCHEDULE_CRON" in
-              "30 2 * * 1-5"|"35 2 * * 1-5"|"40 2 * * 1-5"|"45 2 * * 1-5"|"50 2 * * 1-5")
+              "0 3 * * 1-5"|"5 3 * * 1-5"|"10 3 * * 1-5"|"15 3 * * 1-5"|"20 3 * * 1-5")
                 TARGET_ACTION="resume"
                 ;;
               "30 9 * * 1-5"|"35 9 * * 1-5"|"40 9 * * 1-5"|"45 9 * * 1-5"|"50 9 * * 1-5")
