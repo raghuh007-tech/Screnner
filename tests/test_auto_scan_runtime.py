@@ -114,6 +114,38 @@ class BackgroundScannerTests(unittest.TestCase):
             scanner.start_background_scanner()
         self.assertEqual(FakeThread.starts, 1)
 
+    def test_background_loop_does_not_scan_on_weekends(self):
+        scanner.TOKEN = "test-token"
+        scanner.datetime = type("WeekendDateTime", (), {
+            "now": classmethod(lambda cls, tz=None: RealDateTime(2026, 12, 12, 10, 0, tzinfo=scanner.IST))
+        })
+
+        def stop_after_sleep(seconds):
+            self.assertEqual(seconds, 15)
+            raise StopLoop()
+
+        with patch.object(scanner, "_perform_scan_response") as scan, \
+             patch.object(scanner.time, "sleep", side_effect=stop_after_sleep):
+            with self.assertRaises(StopLoop):
+                scanner.background_scan_loop()
+        scan.assert_not_called()
+
+    def test_background_loop_does_not_scan_after_market_close(self):
+        scanner.TOKEN = "test-token"
+        scanner.datetime = type("AfterCloseDateTime", (), {
+            "now": classmethod(lambda cls, tz=None: RealDateTime(2026, 12, 9, 15, 0, tzinfo=scanner.IST))
+        })
+
+        def stop_after_sleep(seconds):
+            self.assertEqual(seconds, 15)
+            raise StopLoop()
+
+        with patch.object(scanner, "_perform_scan_response") as scan, \
+             patch.object(scanner.time, "sleep", side_effect=stop_after_sleep):
+            with self.assertRaises(StopLoop):
+                scanner.background_scan_loop()
+        scan.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
