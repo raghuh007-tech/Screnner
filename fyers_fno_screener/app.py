@@ -111,6 +111,13 @@ ivf_refresh_running = False
 ivf_refresh_at = {}
 IVF_REFRESH_SECONDS = 60
 
+# Automatic live scanner state. Gunicorn is intentionally configured with one worker.
+BACKGROUND_SCAN_INTERVAL_SECONDS = 60
+background_scan_start_lock = threading.Lock()
+background_scan_started = False
+latest_scan_lock = threading.RLock()
+latest_scan_payload = None
+
 
 def trim_recent_intraday_sessions(candles, today=None, keep_sessions=21):
     """Keep the latest 20 completed sessions plus today's candles for live volume rules."""
@@ -1823,8 +1830,7 @@ def ivf_volume_method_comparison():
     })
 
 
-@app.route('/api/scan')
-def scan():
+def _perform_scan_response():
     try:
         if not TOKEN:
             return jsonify({'error': 'Connect ZERODHA to start the live scan.', 'rows': []}), 400
@@ -1883,6 +1889,31 @@ def scan():
     except Exception as exc:
         cache['last_error'] = str(exc)
         return jsonify({'error': str(exc), 'rows': []}), 400
+
+
+@app.route('/api/scan')
+def scan():
+    """Return the latest background scan without making broker calls in a web request."""
+    with latest_scan_lock:
+        payload = latest_scan_payload
+    if payload is not None:
+        return jsonify(payload)
+
+    now = datetime.now(IST)
+    if not TOKEN:
+        return jsonify({'error': 'Connect ZERODHA to start the live scan.', 'rows': []})
+    return jsonify({
+        'rows': [], 'top_gainers': [], 'top_gainer_history': [],
+        'coverage': 0, 'quote_volume_nonzero': 0,
+        'universe': len(cache['symbols']), 'matched': 0,
+        'pd_breakouts': 0, 'momentum_count': 0, 'near_52w': 0,
+        'week52_momentum': 0, 'sentiment': {}, 'market_context': {},
+        'sector_coverage': 0, 'history_ready': 0,
+        'history_running': cache['history_running'],
+        'updated_at': now.isoformat(timespec='seconds'),
+        'market_time': now.strftime('%H:%M:%S IST'),
+        'scanner_state': 'waiting_for_first_background_scan',
+    })
 
 
 
@@ -2996,6 +3027,75 @@ def backtest_strategy_v2_run():
             strategy_v2_state.update({'status':'running','message':'IVF V2 calculation started.'})
     threading.Thread(target=_strategy_v2_compute,name='backtest-strategy-v2-worker',daemon=True).start()
     return jsonify({'ok':True,'message':'IVF V2 calculation started.'})
+
+
+def background_scan_loop():
+    """Run one scan per minute during market hours, independent of browser sessions."""
+    global latest_scan_payload
+    app.logger.info('Automatic scanner started; schedule 09:15-15:00 IST, every 60 seconds.')
+    while True:
+        now = datetime.now(IST)
+        market_open = (
+            now.weekday() < 5
+            and (now.hour, now.minute) >= (9, 15)
+            and (now.hour, now.minute) < (15, 0)
+        )
+        if not market_open:
+            time.sleep(15)
+            continue
+        if not TOKEN:
+            app.logger.warning('Automatic scanner is waiting for Zerodha connection.')
+            time.sleep(30)
+            continue
+
+        cycle_started = time.monotonic()
+        try:
+            with app.app_context():
+                result = _perform_scan_response()
+                if isinstance(result, tuple):
+                    response, status_code = result
+                else:
+                    response, status_code = result, getattr(result, 'status_code', 200)
+                if status_code < 400:
+                    payload = response.get_json(silent=True)
+                    if isinstance(payload, dict) and payload.get('rows') is not None:
+                        with latest_scan_lock:
+                            latest_scan_payload = payload
+                        app.logger.info(
+                            'Automatic scan completed at %s: %s/%s quotes, %s matches, %s Top 10 gainers.',
+                            payload.get('market_time'), payload.get('coverage'),
+                            payload.get('universe'), payload.get('matched'),
+                            len(payload.get('top_gainers') or [])
+                        )
+                    else:
+                        app.logger.warning('Automatic scan returned an invalid response payload.')
+                else:
+                    app.logger.warning('Automatic scan returned HTTP %s.', status_code)
+        except Exception as exc:
+            app.logger.exception('Automatic scan cycle failed: %s', exc)
+
+        remaining = BACKGROUND_SCAN_INTERVAL_SECONDS - (time.monotonic() - cycle_started)
+        if remaining > 0:
+            time.sleep(remaining)
+
+
+def start_background_scanner():
+    """Start one daemon scanner thread in the single Gunicorn worker."""
+    global background_scan_started
+    with background_scan_start_lock:
+        if background_scan_started:
+            return
+        thread = threading.Thread(
+            target=background_scan_loop,
+            name='oldpal-background-scanner',
+            daemon=True,
+        )
+        thread.start()
+        background_scan_started = True
+
+
+# The scanner is started by gunicorn.conf.py after the worker is initialized.
+# This avoids creating a background thread during Gunicorn's app-import phase.
 
 
 if __name__ == '__main__':
