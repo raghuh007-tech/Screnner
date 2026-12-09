@@ -3094,8 +3094,8 @@ def start_background_scanner():
         background_scan_started = True
 
 
-# Gunicorn runs one worker for this app; start the scanner after module initialization.
-start_background_scanner()
+# The scanner is started by gunicorn.conf.py after the worker is initialized.
+# This avoids creating a background thread during Gunicorn's app-import phase.
 
 
 if __name__ == '__main__':
