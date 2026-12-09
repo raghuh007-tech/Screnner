@@ -3031,6 +3031,7 @@ def backtest_strategy_v2_run():
 
 def background_scan_loop():
     """Run one scan per minute during market hours, independent of browser sessions."""
+    global latest_scan_payload
     app.logger.info('Automatic scanner started; schedule 09:15-15:00 IST, every 60 seconds.')
     while True:
         now = datetime.now(IST)
@@ -3059,7 +3060,6 @@ def background_scan_loop():
                     payload = response.get_json(silent=True)
                     if isinstance(payload, dict) and payload.get('rows') is not None:
                         with latest_scan_lock:
-                            global latest_scan_payload
                             latest_scan_payload = payload
                         app.logger.info(
                             'Automatic scan completed at %s: %s/%s quotes, %s matches, %s Top 10 gainers.',
