@@ -19,7 +19,7 @@ jobs:
           pip install -r fyers_fno_screener/requirements.txt
       - name: Compile application modules
         run: |
-          python -m py_compile fyers_fno_screener/app.py fyers_fno_screener/ivf_v2_validator.py
+          python -m py_compile fyers_fno_screener/app.py fyers_fno_screener/ivf_v2_validator.py fyers_fno_screener/gunicorn.conf.py
       - name: Run isolated scanner runtime tests
         run: |
           python -m unittest discover -s tests -v
